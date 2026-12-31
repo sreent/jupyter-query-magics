@@ -13,6 +13,7 @@ pip install git+https://github.com/sreent/jupyter-query-magics.git
 With optional backends:
 
 ```bash
+pip install "cellspell[xpath] @ git+https://github.com/sreent/jupyter-query-magics.git"     # lxml, for --ns
 pip install "cellspell[cypher] @ git+https://github.com/sreent/jupyter-query-magics.git"    # Neo4j
 pip install "cellspell[sparql] @ git+https://github.com/sreent/jupyter-query-magics.git"    # RDFLib
 pip install "cellspell[mongodb] @ git+https://github.com/sreent/jupyter-query-magics.git"   # PyMongo
@@ -85,14 +86,26 @@ Python Cookbook
 | Command | Description |
 |---------|-------------|
 | `%xpath` | Show xmllint version |
-| `%xpath file.xml` | Check well-formedness |
+| `%xpath file.xml` | Check well-formedness: prints `✓ Well-formed` or `✗ Not well-formed:` |
 | `%xpath --dtd s.dtd f.xml` | Validate against DTD |
-| `%xpath --xsd s.xsd f.xml` | Validate against XSD |
+| `%xpath --xsd s.xsd f.xml` | Validate against XSD: prints `✓ Valid` or `✗ Validation failed:` |
 | `%xpath --rng s.rng f.xml` | Validate against RelaxNG |
 | `%%xpath file.xml` | Run XPath query (XML output is formatted by default) |
 | `%%xpath --no-format file.xml` | Raw output without pretty-printing |
 | `%%xpath --html file.html` | Parse as HTML instead of XML |
-| `%%xpath --ns prefix=uri file.xml` | Register namespace (repeatable) |
+| `%%xpath --ns prefix=uri file.xml` | Bind a prefix to a namespace (repeatable); needs `lxml` (the `xpath` extra) |
+
+A query that matches nothing prints `(no results)`: an empty result is not an error. A file in a
+namespace, including a default one (`xmlns="..."`), needs `--ns` and prefixed names in the path,
+because XPath 1.0 has no default namespace:
+
+```python
+%%xpath --ns tei=http://www.tei-c.org/ns/1.0 castlist.xml
+//tei:castItem/tei:role/text()
+```
+
+With `--ns`, the expression is evaluated with lxml (xmllint cannot bind prefixes on the command
+line) and printed the same way as any other result.
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/sreent/jupyter-query-magics/blob/main/examples/demo_xpath.ipynb)
 

@@ -38,10 +38,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+xpath = ["lxml>=4.6"]
 cypher = ["neo4j>=5.0"]
 sparql = ["rdflib>=6.0"]
 mongodb = ["pymongo>=4.0"]
-all = ["neo4j>=5.0", "rdflib>=6.0", "pymongo>=4.0"]
+all = ["lxml>=4.6", "neo4j>=5.0", "rdflib>=6.0", "pymongo>=4.0"]
 dev = ["pytest", "build", "twine"]
 
 [project.urls]
