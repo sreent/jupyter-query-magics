@@ -14,15 +14,20 @@ Commands:
     %%xpath books.xml                  Query an XML file (formatted by default)
     %%xpath --no-format books.xml      Raw output (no pretty-print)
     %%xpath --html page.html           Parse as HTML
-    %%xpath --ns dc=http://... f.xml   With namespace
+    %%xpath --ns dc=http://... f.xml   With namespace (evaluated with lxml)
 """
 
+import re
 import shutil
 import subprocess
 import textwrap
 from pathlib import Path
 
 from IPython.core.magic import Magics, line_cell_magic, magics_class
+
+SCHEMA_OPTIONS = {"--dtd": "--dtdvalid", "--xsd": "--schema", "--rng": "--relaxng"}
+XML_NAMESPACE = "http://www.w3.org/XML/1998/namespace"
+NO_RESULTS = "(no results)"
 
 
 def _check_xmllint():
@@ -72,6 +77,151 @@ def _format_xml(xml_string):
     return textwrap.dedent(result).strip()
 
 
+def _validation_verdict(returncode, output, schema_given):
+    """The first line `%xpath` prints for a check of a file.
+
+    With no schema, xmllint only parses the file, so success means well-formed, not valid.
+    A file that does not parse is not well-formed, whatever schema was given.
+    """
+    if returncode == 0:
+        return "✓ Valid" if schema_given else "✓ Well-formed"
+    if "failed to load" in output and "parser error" not in output:
+        return "✗ Could not read the file:"
+    if "parser error" in output or not schema_given:
+        return "✗ Not well-formed:"
+    if "failed to compile" in output:
+        return "✗ The schema could not be read:"
+    return "✗ Validation failed:"
+
+
+def _is_empty_result(message):
+    """xmllint --xpath exits with an error when nothing matches; that is a result, not an error."""
+    return message.strip() == "XPath set is empty"
+
+
+def _clean_xpath_error(message):
+    """xmllint's XPath error, without its own "XPath error :" prefix and closing line."""
+    lines = [line for line in message.strip().split("\n") if line.strip() != "XPath evaluation failure"]
+    if lines:
+        lines[0] = re.sub(r"^XPath error\s*:\s*", "", lines[0])
+    return "\n".join(lines).strip()
+
+
+def _format_number(value):
+    """A number as xmllint --xpath prints it (C's %g: up to six significant digits)."""
+    return format(value, "g")
+
+
+def _parse_namespaces(specs):
+    """{"prefix": "uri"} from --ns values of the form prefix=uri."""
+    namespaces = {}
+    for spec in specs:
+        prefix, sep, uri = spec.partition("=")
+        if not sep or not prefix or not uri:
+            raise ValueError(f"--ns expects prefix=uri, got: {spec}")
+        namespaces[prefix] = uri
+    return namespaces
+
+
+def _attribute_name(attribute, namespaces):
+    """An attribute's name as written in XML: xml:id, not {http://www.w3.org/XML/1998/namespace}id."""
+    name = attribute.attrname
+    if not name.startswith("{"):
+        return name
+    uri, local = name[1:].split("}", 1)
+    if uri == XML_NAMESPACE:
+        return f"xml:{local}"
+    parent = attribute.getparent()
+    in_scope = dict(parent.nsmap) if parent is not None else {}
+    in_scope.update(namespaces)
+    prefix = next((p for p, u in in_scope.items() if u == uri and p), None)
+    return f"{prefix}:{local}" if prefix else local
+
+
+def _own_namespaces(element):
+    """The namespace declarations written on this element in the file, not inherited ones."""
+    parent = element.getparent()
+    inherited = parent.nsmap if parent is not None else {}
+    return {p: u for p, u in element.nsmap.items() if inherited.get(p) != u}
+
+
+def _serialize_element(element, fmt):
+    """An element as xmllint --xpath prints it: without the namespace declarations it inherits."""
+    from lxml import etree
+
+    if fmt:
+        parser = etree.XMLParser(remove_blank_text=True)
+        copy = etree.fromstring(etree.tostring(element, with_tail=False), parser)
+        text = etree.tostring(copy, pretty_print=True, encoding="unicode").strip()
+    else:
+        text = etree.tostring(element, with_tail=False, encoding="unicode").strip()
+    if isinstance(element.tag, str):  # an element, not a comment or processing instruction
+        own = _own_namespaces(element)
+        end = text.index(">")
+
+        def keep(match):
+            prefix = match.group(1) or None
+            return match.group(0) if own.get(prefix) == match.group(2) else ""
+
+        start_tag = re.sub(r'\s+xmlns(?::([\w.-]+))?="([^"]*)"', keep, text[:end])
+        text = start_tag + text[end:]
+    return text
+
+
+def _xpath_with_namespaces(xml_file, expression, namespace_specs, html_mode=False, fmt=True):
+    """Evaluate an XPath expression with prefixes bound, using lxml.
+
+    xmllint --xpath cannot bind prefixes, and its interactive shell prints a debugging dump rather
+    than the nodes, so namespaced queries are evaluated here. The result is printed as
+    xmllint --xpath prints results: elements as XML, text one node per line, attributes as
+    name="value", numbers like %g, booleans as true or false.
+
+    Returns (text, error); one of them is None. An empty node-set gives "".
+    """
+    try:
+        from lxml import etree
+    except ImportError:
+        return None, "--ns needs lxml. Install it with: pip install lxml"
+
+    try:
+        namespaces = _parse_namespaces(namespace_specs)
+    except ValueError as e:
+        return None, str(e)
+
+    parser = etree.HTMLParser() if html_mode else etree.XMLParser()
+    try:
+        tree = etree.parse(xml_file, parser)
+    except (OSError, etree.XMLSyntaxError) as e:
+        return None, str(e)
+
+    try:
+        result = tree.xpath(expression, namespaces=namespaces)
+    except etree.XPathError as e:
+        return None, str(e)
+
+    if isinstance(result, bool):
+        return ("true" if result else "false"), None
+    if isinstance(result, float):
+        return _format_number(result), None
+    if isinstance(result, str):
+        return str(result), None
+
+    lines = []
+    for item in result:
+        if isinstance(item, etree._Element):
+            lines.append(_serialize_element(item, fmt))
+        elif getattr(item, "is_attribute", False):
+            lines.append(f' {_attribute_name(item, namespaces)}="{item}"')
+        elif isinstance(item, etree._ElementTree):
+            lines.append(_serialize_element(item.getroot(), fmt))
+        elif isinstance(item, tuple) and len(item) == 2:  # a namespace node: (prefix, uri)
+            prefix, uri = item
+            lines.append(f' xmlns:{prefix}="{uri}"' if prefix else f' xmlns="{uri}"')
+        else:
+            lines.append(str(item))
+    return "\n".join(lines), None
+
+
 @magics_class
 class XPathMagics(Magics):
     """Jupyter magics for running XPath queries via xmllint."""
@@ -83,7 +233,7 @@ class XPathMagics(Magics):
         print(f"xmllint: {version}")
 
     def _validate(self, parts):
-        """Validate an XML file.
+        """Check an XML file: well-formed with no schema given, valid against a schema otherwise.
 
         Usage:
             %xpath file.xml
@@ -92,16 +242,12 @@ class XPathMagics(Magics):
             %xpath --rng schema.rng file.xml
         """
         args = ["--noout"]
+        schema_given = False
         i = 0
         while i < len(parts):
-            if parts[i] == "--dtd" and i + 1 < len(parts):
-                args.extend(["--dtdvalid", parts[i + 1]])
-                i += 2
-            elif parts[i] == "--xsd" and i + 1 < len(parts):
-                args.extend(["--schema", parts[i + 1]])
-                i += 2
-            elif parts[i] == "--rng" and i + 1 < len(parts):
-                args.extend(["--relaxng", parts[i + 1]])
+            if parts[i] in SCHEMA_OPTIONS and i + 1 < len(parts):
+                args.extend([SCHEMA_OPTIONS[parts[i]], parts[i + 1]])
+                schema_given = True
                 i += 2
             else:
                 args.append(parts[i])
@@ -110,12 +256,8 @@ class XPathMagics(Magics):
         stdout, stderr, rc = _run_xmllint(args)
         output = (stdout + stderr).strip()
 
-        if rc == 0:
-            print("✓ Valid")
-            if output:
-                print(output)
-        else:
-            print("✗ Validation failed:")
+        print(_validation_verdict(rc, output, schema_given))
+        if output:
             print(output)
 
     @line_cell_magic
@@ -186,50 +328,32 @@ class XPathMagics(Magics):
             print("Error: No XPath expression provided.")
             return
 
-        cmd_args = []
-        if html_mode:
-            cmd_args.append("--html")
-
         if namespaces:
-            shell_commands = ""
-            for ns in namespaces:
-                shell_commands += f"setns {ns}\n"
-            shell_commands += f"xpath {xpath_expr}\n"
-            shell_commands += "quit\n"
-
-            cmd_args.extend(["--shell", xml_file])
-            stdout, stderr, rc = _run_xmllint(cmd_args, input_text=shell_commands)
-
-            lines = stdout.strip().split("\n")
-            result_lines = []
-            capture = False
-            for l in lines:
-                if l.startswith("Object is a"):
-                    capture = True
-                    continue
-                if l.strip().startswith("/ >"):
-                    continue
-                if capture:
-                    result_lines.append(l)
-
-            output = "\n".join(result_lines).strip()
+            output, error = _xpath_with_namespaces(xml_file, xpath_expr, namespaces, html_mode, fmt)
+            if error is not None:
+                print(f"XPath error: {error}")
+                return
         else:
+            cmd_args = ["--html"] if html_mode else []
             cmd_args.extend(["--xpath", xpath_expr, xml_file])
             stdout, stderr, rc = _run_xmllint(cmd_args)
 
             if rc != 0:
                 error_msg = stderr.strip() or stdout.strip()
-                print(f"XPath error: {error_msg}")
-                return
+                if not _is_empty_result(error_msg):
+                    print(f"XPath error: {_clean_xpath_error(error_msg)}")
+                    return
+                output = ""
+            else:
+                output = stdout
 
-            output = stdout
+            if fmt and output.strip().startswith("<"):
+                output = _format_xml(output)
 
         if not output or not output.strip():
-            print("(no results)")
+            self.shell.user_ns["_xpath"] = ""
+            print(NO_RESULTS)
             return
-
-        if fmt and output.strip().startswith("<"):
-            output = _format_xml(output)
 
         self.shell.user_ns["_xpath"] = output.strip()
         print(output)
