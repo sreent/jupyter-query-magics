@@ -213,12 +213,16 @@ SELECT ?planet ?planetLabel WHERE {
 
 | Command | Description |
 |---------|-------------|
-| `%sparql` | Show loaded graph info |
-| `%sparql --reset` | Clear loaded graph |
-| `%%sparql --file data.ttl` | Query single RDF file (via rdflib) |
-| `%%sparql --files a.ttl,b.ttl` | Query multiple RDF files (merged graph) |
+| `%sparql` | Show the graph the last query ran on |
+| `%sparql --reset` | Forget the loaded graphs |
+| `%%sparql --file data.ttl` | Query one RDF file (via rdflib) |
+| `%%sparql --files a.ttl,b.ttl` | Query several RDF files, merged into one graph |
 | `%%sparql --file data.rdf --format xml` | Query with explicit RDF format |
 | `%%sparql --endpoint <url>` | Query SPARQL endpoint |
+
+**Which graph a query runs on:** a file query runs on the files its cell names, and on nothing else. `--files a.ttl,b.ttl` merges the files into one graph, where a triple that both files hold counts once; the line printed when the files are loaded gives each file's triples and the merged graph's. A file is loaded again when it changes on disk.
+
+**URIs in the results:** a URI is written with a prefix that the query declares (`PREFIX ex: <http://example.org/movie#>` prints `ex:film_tt1160419`) or, in a file query, one that the file declares; any other URI is written in full. `_sparql` keeps every value in full.
 
 **Supported RDF formats:** `.ttl` (Turtle), `.rdf`/`.xml`/`.owl` (RDF/XML), `.n3`, `.nt` (N-Triples), `.jsonld`, `.trig`, `.nq`
 
